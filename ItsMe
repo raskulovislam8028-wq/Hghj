@@ -1,0 +1,427 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.2.0
+      - name: src
+        run: |
+          set -e
+          cat > build.gradle <<'EOF_X'
+          plugins {
+              id 'fabric-loom' version '1.14-SNAPSHOT'
+              id 'maven-publish'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base { archivesName = project.archives_base_name }
+
+          repositories { }
+
+          loom {
+              splitEnvironmentSourceSets()
+              mods {
+                  "activityglimpse" {
+                      sourceSet sourceSets.main
+                      sourceSet sourceSets.client
+                  }
+              }
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") { expand "version": inputs.properties.version }
+          }
+
+          tasks.withType(JavaCompile).configureEach { it.options.release = 21 }
+
+          java {
+              withSourcesJar()
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+          EOF_X
+          cat > gradle.properties <<'EOF_X'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          minecraft_version=1.21.11
+          yarn_mappings=1.21.11+build.6
+          loader_version=0.18.2
+          loom_version=1.14-SNAPSHOT
+          fabric_version=0.140.0+1.21.11
+
+          mod_version=1.0.0
+          maven_group=dev.activityglimpse
+          archives_base_name=activityglimpse
+          EOF_X
+          cat > settings.gradle <<'EOF_X'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          EOF_X
+          mkdir -p src/client/java/dev/activityglimpse
+          cat > src/client/java/dev/activityglimpse/ActivityGlimpseClient.java <<'EOF_X'
+          package dev.activityglimpse;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+          import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+          import net.minecraft.client.gui.screen.ChatScreen;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.screen.ingame.AbstractSignEditScreen;
+          import net.minecraft.client.gui.screen.ingame.BookEditScreen;
+          import net.minecraft.client.gui.screen.ingame.CreativeInventoryScreen;
+          import net.minecraft.client.gui.screen.ingame.HandledScreen;
+          import net.minecraft.client.gui.screen.ingame.InventoryScreen;
+          public class ActivityGlimpseClient implements ClientModInitializer {
+          private int last = -1;
+          @Override
+          public void onInitializeClient() {
+          ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> last = -1);
+          ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> last = -1);
+          ClientTickEvents.END_CLIENT_TICK.register(client -> {
+          if (client.player == null) return;
+          int kind = kindOf(client.currentScreen);
+          if (kind != last && ClientPlayNetworking.canSend(ActivityPayload.ID)) {
+          last = kind;
+          ClientPlayNetworking.send(new ActivityPayload(kind));
+          }
+          });
+          }
+          private static int kindOf(Screen s) {
+          if (s == null) return ActivityPayload.NONE;
+          if (s instanceof ChatScreen || s instanceof BookEditScreen || s instanceof AbstractSignEditScreen)
+          return ActivityPayload.CHAT;
+          if (s instanceof InventoryScreen || s instanceof CreativeInventoryScreen) return ActivityPayload.INVENTORY;
+          if (s instanceof HandledScreen<?>) return ActivityPayload.CONTAINER;
+          return ActivityPayload.MENU;
+          }
+          }
+          EOF_X
+          mkdir -p src/main/java/dev/activityglimpse
+          cat > src/main/java/dev/activityglimpse/ActivityGlimpse.java <<'EOF_X'
+          package dev.activityglimpse;
+          import net.fabricmc.api.ModInitializer;
+          import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+          import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+          import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
+          import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+          import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+          public class ActivityGlimpse implements ModInitializer {
+          public static final String MOD_ID = "activityglimpse";
+          @Override
+          public void onInitialize() {
+          PayloadTypeRegistry.playC2S().register(ActivityPayload.ID, ActivityPayload.CODEC);
+          ServerPlayNetworking.registerGlobalReceiver(ActivityPayload.ID,
+          (payload, context) -> ActivityTracker.onClientReport(context.server(), context.player(), payload.kind()));
+          ServerLifecycleEvents.SERVER_STARTED.register(ActivityTracker::cleanupOrphans);
+          ServerTickEvents.END_SERVER_TICK.register(ActivityTracker::tick);
+          ServerPlayConnectionEvents.DISCONNECT.register(
+          (handler, server) -> ActivityTracker.remove(server, handler.getPlayer().getUuid()));
+          }
+          }
+          EOF_X
+          mkdir -p src/main/java/dev/activityglimpse
+          cat > src/main/java/dev/activityglimpse/ActivityPayload.java <<'EOF_X'
+          package dev.activityglimpse;
+          import net.minecraft.network.RegistryByteBuf;
+          import net.minecraft.network.codec.PacketCodec;
+          import net.minecraft.network.codec.PacketCodecs;
+          import net.minecraft.network.packet.CustomPayload;
+          import net.minecraft.util.Identifier;
+          public record ActivityPayload(int kind) implements CustomPayload {
+          public static final int NONE = 0, CHAT = 1, INVENTORY = 2, CONTAINER = 3, MENU = 4;
+          public static final CustomPayload.Id<ActivityPayload> ID =
+          new CustomPayload.Id<>(Identifier.of(ActivityGlimpse.MOD_ID, "activity"));
+          public static final PacketCodec<RegistryByteBuf, ActivityPayload> CODEC =
+          PacketCodec.tuple(PacketCodecs.VAR_INT, ActivityPayload::kind, ActivityPayload::new);
+          @Override
+          public CustomPayload.Id<? extends CustomPayload> getId() {
+          return ID;
+          }
+          }
+          EOF_X
+          mkdir -p src/main/java/dev/activityglimpse
+          cat > src/main/java/dev/activityglimpse/ActivityTracker.java <<'EOF_X'
+          package dev.activityglimpse;
+          import net.minecraft.network.packet.s2c.play.PlayerListS2CPacket;
+          import net.minecraft.registry.Registries;
+          import net.minecraft.screen.ScreenHandler;
+          import net.minecraft.server.MinecraftServer;
+          import net.minecraft.server.network.ServerPlayerEntity;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.Formatting;
+          import net.minecraft.util.Identifier;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.screen.slot.Slot;
+          import java.util.ArrayList;
+          import java.util.LinkedHashMap;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.UUID;
+          import java.util.concurrent.ConcurrentHashMap;
+          public final class ActivityTracker {
+          private static final int IDLE_SECONDS = 180;
+          private static final boolean ANNOUNCE = true;
+          private static final int CHECK_INTERVAL_TICKS = 10;
+          private static final Map<UUID, State> STATES = new ConcurrentHashMap<>();
+          private static final class State {
+          int clientKind = ActivityPayload.NONE;
+          long lastActive;
+          double x, y, z;
+          float yaw, pitch;
+          boolean init;
+          boolean idle;
+          String label = "";
+          String panel = "";
+          }
+          private ActivityTracker() {}
+          public static void remove(MinecraftServer server, UUID id) {
+          State s = STATES.remove(id);
+          if (s != null && !s.panel.isEmpty()) run(server, "execute as " + id + " at @s run kill @e[type=text_display,tag=" + tag(id) + ",distance=..4]");
+          }
+          public static void cleanupOrphans(MinecraftServer server) {
+          run(server, "execute in minecraft:overworld run kill @e[type=text_display,tag=ag_panel]");
+          }
+          private static String tag(UUID id) {
+          return "ag_" + id;
+          }
+          private static void run(MinecraftServer server, String cmd) {
+          try {
+          server.getCommandManager().getDispatcher().execute(cmd, server.getCommandSource().withSilent());
+          } catch (Exception ignored) {
+          }
+          }
+          public static void onClientReport(MinecraftServer server, ServerPlayerEntity player, int kind) {
+          State s = STATES.computeIfAbsent(player.getUuid(), k -> new State());
+          if (kind < 0 || kind > ActivityPayload.MENU) kind = ActivityPayload.NONE;
+          if (s.clientKind != kind) {
+          s.clientKind = kind;
+          s.lastActive = server.getTicks();
+          }
+          update(server, player, s);
+          }
+          public static void tick(MinecraftServer server) {
+          if (server.getTicks() % CHECK_INTERVAL_TICKS != 0) return;
+          for (ServerPlayerEntity player : server.getPlayerManager().getPlayerList()) {
+          State s = STATES.computeIfAbsent(player.getUuid(), k -> new State());
+          long now = server.getTicks();
+          double dx = player.getX() - s.x, dy = player.getY() - s.y, dz = player.getZ() - s.z;
+          boolean moved = !s.init
+          || dx * dx + dy * dy + dz * dz > 0.0004
+          || Math.abs(player.getYaw() - s.yaw) > 0.5f
+          || Math.abs(player.getPitch() - s.pitch) > 0.5f;
+          if (moved) s.lastActive = now;
+          s.init = true;
+          s.x = player.getX(); s.y = player.getY(); s.z = player.getZ();
+          s.yaw = player.getYaw(); s.pitch = player.getPitch();
+          update(server, player, s);
+          }
+          }
+          private static void update(MinecraftServer server, ServerPlayerEntity player, State s) {
+          boolean idleNow = server.getTicks() - s.lastActive >= IDLE_SECONDS * 20L;
+          if (idleNow != s.idle) {
+          s.idle = idleNow;
+          if (ANNOUNCE) {
+          server.getPlayerManager().broadcast(player.getName().copy()
+          .append(Text.literal(idleNow ? " is now idle" : " is back").formatted(Formatting.GRAY)), false);
+          }
+          }
+          String label = computeLabel(player, s, idleNow);
+          if (!label.equals(s.label)) {
+          s.label = label;
+          server.getPlayerManager().sendToAll(
+          new PlayerListS2CPacket(PlayerListS2CPacket.Action.UPDATE_DISPLAY_NAME, player));
+          }
+          syncPanel(server, player, s, idleNow);
+          }
+          private static void syncPanel(MinecraftServer server, ServerPlayerEntity player, State s, boolean idle) {
+          String text = idle ? "" : panelText(player, s);
+          if (text.equals(s.panel)) return;
+          UUID id = player.getUuid();
+          String tag = tag(id);
+          String at = "execute as " + id + " at @s run ";
+          String selector = "@e[type=text_display,tag=" + tag + ",limit=1,sort=nearest,distance=..4]";
+          if (text.isEmpty()) {
+          run(server, at + "kill @e[type=text_display,tag=" + tag + ",distance=..4]");
+          } else if (s.panel.isEmpty()) {
+          run(server, at + "summon text_display ~ ~ ~ {Tags:[\"ag_panel\",\"" + tag + "\"],billboard:\"center\","
+          + "line_width:220,background:-1728053248,"
+          + "transformation:{left_rotation:[0f,0f,0f,1f],right_rotation:[0f,0f,0f,1f],"
+          + "scale:[0.6f,0.6f,0.6f],translation:[0f,0.55f,0f]},text:" + text + "}");
+          run(server, at + "ride " + selector + " mount @s");
+          } else {
+          run(server, at + "data modify entity " + selector + " text set value " + text);
+          }
+          s.panel = text;
+          }
+          private static String panelText(ServerPlayerEntity player, State s) {
+          String container = containerLabel(player);
+          if (container != null) {
+          return "[{text:\"" + container + "\",bold:true,color:\"yellow\"},{text:\"" + contents(player) + "\",color:\"white\"}]";
+          }
+          if (s.clientKind == ActivityPayload.INVENTORY) {
+          ItemStack held = player.getMainHandStack();
+          String extra = held.isEmpty() ? "" : "\\nHolding: " + pretty(held) ;
+          return "[{text:\"Inventory\",bold:true,color:\"yellow\"},{text:\"" + extra + "\",color:\"gray\"}]";
+          }
+          return "";
+          }
+          private static String contents(ServerPlayerEntity player) {
+          ScreenHandler h = player.currentScreenHandler;
+          Map<String, Integer> counts = new LinkedHashMap<>();
+          for (Slot slot : h.slots) {
+          if (slot.inventory == player.getInventory()) continue;
+          ItemStack st = slot.getStack();
+          if (st.isEmpty()) continue;
+          counts.merge(pretty(st), st.getCount(), Integer::sum);
+          }
+          if (counts.isEmpty()) return "\\n(empty)";
+          List<Map.Entry<String, Integer>> list = new ArrayList<>(counts.entrySet());
+          list.sort((a, b) -> b.getValue() - a.getValue());
+          StringBuilder sb = new StringBuilder();
+          int shown = 0;
+          for (Map.Entry<String, Integer> e : list) {
+          if (shown++ >= 8) { sb.append("\\n..."); break; }
+          sb.append("\\n").append(e.getValue()).append("x ").append(e.getKey());
+          }
+          return sb.toString();
+          }
+          private static String pretty(ItemStack stack) {
+          String path = Registries.ITEM.getId(stack.getItem()).getPath();
+          StringBuilder sb = new StringBuilder();
+          for (String part : path.split("_")) {
+          if (part.isEmpty()) continue;
+          if (sb.length() > 0) sb.append(' ');
+          sb.append(Character.toUpperCase(part.charAt(0))).append(part.substring(1));
+          }
+          return sb.toString();
+          }
+          private static String computeLabel(ServerPlayerEntity player, State s, boolean idle) {
+          if (idle) return "idle";
+          if (s.clientKind == ActivityPayload.CHAT) return "typing";
+          if (s.clientKind == ActivityPayload.INVENTORY) return "Inventory";
+          String container = containerLabel(player);
+          if (container != null) return container;
+          if (s.clientKind == ActivityPayload.CONTAINER || s.clientKind == ActivityPayload.MENU) return "Menu";
+          return "";
+          }
+          private static String containerLabel(ServerPlayerEntity player) {
+          ScreenHandler h = player.currentScreenHandler;
+          if (h == null || h == player.playerScreenHandler) return null;
+          try {
+          Identifier id = Registries.SCREEN_HANDLER.getId(h.getType());
+          String p = id.getPath();
+          if (p.startsWith("generic_9x")) return "Chest";
+          return switch (p) {
+          case "generic_3x3" -> "Dispenser";
+          case "shulker_box" -> "Shulker Box";
+          case "hopper" -> "Hopper";
+          case "crafting" -> "Crafting";
+          case "crafter_3x3" -> "Crafter";
+          case "furnace", "blast_furnace", "smoker" -> "Furnace";
+          case "anvil" -> "Anvil";
+          case "enchantment" -> "Enchanting";
+          case "brewing_stand" -> "Brewing";
+          case "merchant" -> "Trading";
+          case "grindstone" -> "Grindstone";
+          case "stonecutter" -> "Stonecutter";
+          case "loom" -> "Loom";
+          case "cartography_table" -> "Cartography";
+          case "smithing" -> "Smithing";
+          case "beacon" -> "Beacon";
+          case "lectern" -> "Lectern";
+          default -> "Menu";
+          };
+          } catch (Exception e) {
+          return "Menu";
+          }
+          }
+          public static Text listName(ServerPlayerEntity player) {
+          State s = STATES.get(player.getUuid());
+          if (s == null || s.label.isEmpty()) return null;
+          return player.getName().copy().append(Text.literal(" (" + s.label + ")").formatted(Formatting.GRAY));
+          }
+          }
+          EOF_X
+          mkdir -p src/main/java/dev/activityglimpse/mixin
+          cat > src/main/java/dev/activityglimpse/mixin/ServerPlayerEntityMixin.java <<'EOF_X'
+          package dev.activityglimpse.mixin;
+          import dev.activityglimpse.ActivityTracker;
+          import net.minecraft.server.network.ServerPlayerEntity;
+          import net.minecraft.text.Text;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+          @Mixin(ServerPlayerEntity.class)
+          public abstract class ServerPlayerEntityMixin {
+          @Inject(method = "getPlayerListName", at = @At("HEAD"), cancellable = true)
+          private void activityglimpse$listName(CallbackInfoReturnable<Text> cir) {
+          Text name = ActivityTracker.listName((ServerPlayerEntity) (Object) this);
+          if (name != null) cir.setReturnValue(name);
+          }
+          }
+          EOF_X
+          mkdir -p src/main/resources
+          cat > src/main/resources/activityglimpse.mixins.json <<'EOF_X'
+          {
+            "required": true,
+            "package": "dev.activityglimpse.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "mixins": ["ServerPlayerEntityMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          EOF_X
+          mkdir -p src/main/resources
+          cat > src/main/resources/fabric.mod.json <<'EOF_X'
+          {
+            "schemaVersion": 1,
+            "id": "activityglimpse",
+            "version": "${version}",
+            "name": "Activity Glimpse",
+            "description": "Shows what other players are doing (typing, in menus, idle) in the tab list. Works server-side; the client part adds typing/inventory detection.",
+            "authors": ["You"],
+            "license": "MIT",
+            "environment": "*",
+            "entrypoints": {
+              "main": ["dev.activityglimpse.ActivityGlimpse"],
+              "client": ["dev.activityglimpse.ActivityGlimpseClient"]
+            },
+            "mixins": ["activityglimpse.mixins.json"],
+            "depends": {
+              "fabricloader": ">=0.18.1",
+              "minecraft": "~1.21.11",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          EOF_X
+      - run: gradle build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mod-jar
+          path: build/libs/*.jar
